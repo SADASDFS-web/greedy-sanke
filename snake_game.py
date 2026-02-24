@@ -17,6 +17,7 @@ import time
 import random
 import pygame
 from typing import List, Tuple, Optional, Dict, Any
+from collections import deque
 
 
 # -------------------------------
@@ -31,6 +32,9 @@ BLACK = (0, 0, 0)
 WHITE = (255, 255, 255)
 GREEN = (0, 200, 0)
 RED = (200, 0, 0)
+GOLD = (255, 215, 0)
+PURPLE = (160, 32, 240)
+CYAN = (0, 200, 200)
 
 # 每秒帧数（游戏速度）
 FPS: int = 10
@@ -49,6 +53,16 @@ SPEED_TRANSITION_MS: int = 500
 MAX_USERNAME_LENGTH: int = 12
 # 本地持久化文件名（相当于 storage_key）
 SCORE_STORAGE_FILE: str = "scores.json"
+
+# 视觉特效参数
+TRAIL_MAX: int = 25
+TRAIL_FADE_MS: int = 600
+SHAKE_DECAY_MS: int = 400
+PARTICLE_COUNT: int = 30
+PARTICLE_LIFE_MS: int = 600
+HELL_THRESHOLD: int = 10
+PORTAL_LIFE_MS: int = 7000
+PORTAL_SPAWN_COOLDOWN_MS: int = 12000
 
 
 def get_chinese_font(size: int) -> pygame.font.Font:
@@ -370,6 +384,76 @@ class ScoreManager:
         return users
 
 
+class ScreenShake:
+    def __init__(self) -> None:
+        self.strength = 0.0
+        self.time_left = 0.0
+
+    def start(self, strength: float, duration_ms: int) -> None:
+        self.strength = max(self.strength, strength)
+        self.time_left = max(self.time_left, float(duration_ms))
+
+    def update(self, dt_ms: float) -> None:
+        if self.time_left > 0:
+            self.time_left -= dt_ms
+            if self.time_left <= 0:
+                self.strength = 0.0
+                self.time_left = 0.0
+            else:
+                self.strength = max(0.0, self.strength * (1.0 - dt_ms / SHAKE_DECAY_MS))
+
+    def offset(self) -> Tuple[int, int]:
+        if self.strength <= 0 or self.time_left <= 0:
+            return (0, 0)
+        return (random.randint(-int(self.strength), int(self.strength)),
+                random.randint(-int(self.strength), int(self.strength)))
+
+
+class Particle:
+    def __init__(self, px: float, py: float, color: Tuple[int, int, int]) -> None:
+        ang = random.uniform(0, 6.28318)
+        spd = random.uniform(60, 160)
+        self.x = px
+        self.y = py
+        self.vx = spd * math_cos(ang)
+        self.vy = spd * math_sin(ang)
+        self.life = float(PARTICLE_LIFE_MS)
+        self.color = color
+        self.size = random.randint(2, 4)
+
+    def update(self, dt_ms: float) -> None:
+        dt = dt_ms / 1000.0
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        self.vy += 200 * dt
+        self.life -= dt_ms
+
+    def alive(self) -> bool:
+        return self.life > 0
+
+    def alpha(self) -> int:
+        return max(0, min(255, int(255 * (self.life / PARTICLE_LIFE_MS))))
+
+
+def math_sin(a: float) -> float:
+    import math
+    return math.sin(a)
+
+
+def math_cos(a: float) -> float:
+    import math
+    return math.cos(a)
+
+
+def draw_grid(surface: pygame.Surface) -> None:
+    dark = (20, 20, 24)
+    surface.fill((8, 8, 12))
+    for x in range(0, WINDOW_WIDTH, GRID_SIZE):
+        pygame.draw.line(surface, dark, (x, 0), (x, WINDOW_HEIGHT))
+    for y in range(0, WINDOW_HEIGHT, GRID_SIZE):
+        pygame.draw.line(surface, dark, (0, y), (WINDOW_WIDTH, y))
+
+
 def draw_block(surface: pygame.Surface, color: Tuple[int, int, int], grid_pos: Tuple[int, int]) -> None:
     """
     在屏幕上绘制单个网格方块
@@ -392,7 +476,12 @@ def draw_snake(surface: pygame.Surface, snake: Snake) -> None:
         snake: Snake 实例
     返回值：无
     """
-    for segment in snake.body:
+    for segment in reversed(snake.body):
+        x, y = segment
+        glow_rect = pygame.Rect(x * GRID_SIZE - 2, y * GRID_SIZE - 2, GRID_SIZE + 4, GRID_SIZE + 4)
+        glow = pygame.Surface((glow_rect.w, glow_rect.h), pygame.SRCALPHA)
+        pygame.draw.rect(glow, (0, 255, 128, 80), glow.get_rect(), border_radius=4)
+        surface.blit(glow, glow_rect.topleft)
         draw_block(surface, GREEN, segment)
 
 
@@ -586,6 +675,22 @@ def show_scoreboard(screen: pygame.Surface, font_big: pygame.font.Font, font_sma
         clock.tick(30)
 
 
+def draw_particles(surface: pygame.Surface, particles: List[Particle]) -> None:
+    for p in particles:
+        if not p.alive():
+            continue
+        s = pygame.Surface((p.size, p.size), pygame.SRCALPHA)
+        s.fill((*p.color, p.alpha()))
+        surface.blit(s, (int(p.x), int(p.y)))
+
+
+def draw_dark_vision(surface: pygame.Surface, center_px: Tuple[int, int], radius: int) -> None:
+    overlay = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 220))
+    pygame.draw.circle(overlay, (0, 0, 0, 0), center_px, radius)
+    surface.blit(overlay, (0, 0))
+
+
 def main() -> None:
     """
     游戏主入口
@@ -622,6 +727,22 @@ def main() -> None:
     spd = SpeedManager()
     move_accum = 0.0  # 积累计时（毫秒）
     score_manager = ScoreManager(SCORE_STORAGE_FILE)
+    world = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT)).convert_alpha()
+    trail = deque(maxlen=TRAIL_MAX)
+    particles: List[Particle] = []
+    shaker = ScreenShake()
+
+    normal_item_color = RED
+    special_items: List[Dict[str, Any]] = []
+    last_portal_time = -PORTAL_SPAWN_COOLDOWN_MS
+    portal_pair: Optional[Tuple[Tuple[int, int], Tuple[int, int], float]] = None
+    obstacles: List[Tuple[int, int]] = []
+    moving_hazards: List[Dict[str, Any]] = []
+
+    dark_vision_ms_left = 0.0
+    invert_ms_left = 0.0
+    invincible_ms_left = 0.0
+    dash_cost_accum = 0.0
 
     running = True
     while running:
@@ -634,13 +755,14 @@ def main() -> None:
                     paused = not paused
                 elif not game_over and not paused:
                     # WSAD 控制方向
-                    if event.key == pygame.K_w:
+                    inv = invert_ms_left > 0
+                    if (event.key == pygame.K_w and not inv) or (event.key == pygame.K_s and inv):
                         snake.set_direction((0, -1))
-                    elif event.key == pygame.K_s:
+                    elif (event.key == pygame.K_s and not inv) or (event.key == pygame.K_w and inv):
                         snake.set_direction((0, 1))
-                    elif event.key == pygame.K_a:
+                    elif (event.key == pygame.K_a and not inv) or (event.key == pygame.K_d and inv):
                         snake.set_direction((-1, 0))
-                    elif event.key == pygame.K_d:
+                    elif (event.key == pygame.K_d and not inv) or (event.key == pygame.K_a and inv):
                         snake.set_direction((1, 0))
                 else:
                     # 游戏结束状态下按 R 重开
@@ -653,6 +775,15 @@ def main() -> None:
                         move_accum = 0.0
                         paused = False
                         game_over = False
+                        particles.clear()
+                        special_items.clear()
+                        portal_pair = None
+                        obstacles.clear()
+                        moving_hazards.clear()
+                        dark_vision_ms_left = 0.0
+                        invert_ms_left = 0.0
+                        invincible_ms_left = 0.0
+                        shaker.start(0, 0)
 
         dt_ms = clock.tick(FPS)
         # 逻辑更新（非游戏结束 & 非暂停）
@@ -660,46 +791,217 @@ def main() -> None:
             # 速度管理更新与移动步进
             spd.set_score(score)
             spd.update(dt_ms)
-            move_accum += dt_ms
-            # 一帧可能多次移动（当 current_interval 低于帧间隔时）
-            while move_accum >= spd.current_interval_ms:
-                move_accum -= spd.current_interval_ms
-                will_grow = (food.pos is not None and (snake.head[0] + snake.direction[0],
-                                                       snake.head[1] + snake.direction[1]) == food.pos)
-                snake.move(grow=will_grow)
-                # 吃到食物：加分并刷新食物
-                if snake.head == food.pos:
-                    score += 1
-                    food.respawn(snake.body)
-                # 撞墙或自撞：游戏结束
-                if check_wall_collision(snake.head) or snake.hits_self():
+            # 冲刺检测与代价
+            keys = pygame.key.get_pressed()
+            dash = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            effective_interval = spd.current_interval_ms / 3.0 if dash else spd.current_interval_ms
+            if dash:
+                dash_cost_accum += dt_ms * 10.0 / 1000.0
+                if dash_cost_accum >= 1.0:
+                    delta = int(dash_cost_accum)
+                    score = max(0, score - delta)
+                    dash_cost_accum -= delta
+                    if score <= 0:
+                        game_over = True
+                        score_manager.update_on_death(username, score)
+                        shaker.start(10, 600)
+                        action = show_scoreboard(screen, font_over, font_score, score_manager, username)
+                        if action == "__switch_user__":
+                            new_user = username_input(screen, font_over, font_score)
+                            if new_user:
+                                username = new_user
+                        move_accum = 0.0
+            else:
+                dash_cost_accum = dash_cost_accum
+
+            # 效果计时
+            if dark_vision_ms_left > 0:
+                dark_vision_ms_left = max(0.0, dark_vision_ms_left - dt_ms)
+            if invert_ms_left > 0:
+                invert_ms_left = max(0.0, invert_ms_left - dt_ms)
+            if invincible_ms_left > 0:
+                invincible_ms_left = max(0.0, invincible_ms_left - dt_ms)
+
+            shaker.update(dt_ms)
+
+            # 动态迷宫与移动障碍
+            if score >= HELL_THRESHOLD and not obstacles:
+                cols = WINDOW_WIDTH // GRID_SIZE
+                rows = WINDOW_HEIGHT // GRID_SIZE
+                for _ in range(20):
+                    x = random.randrange(cols)
+                    y = random.randrange(rows)
+                    if (x, y) not in snake.body and food.pos != (x, y):
+                        obstacles.append((x, y))
+                for row in range(5, rows, 8):
+                    moving_hazards.append({"x": 2, "y": row, "dir": 1, "min": 2, "max": cols - 3, "timer": 0.0})
+            # 移动障碍更新
+            for hz in moving_hazards:
+                hz["timer"] += dt_ms
+                if hz["timer"] >= 150:
+                    hz["timer"] = 0.0
+                    hz["x"] += hz["dir"]
+                    if hz["x"] >= hz["max"] or hz["x"] <= hz["min"]:
+                        hz["dir"] *= -1
+                if (snake.head[0], snake.head[1]) == (hz["x"], hz["y"]):
                     game_over = True
                     score_manager.update_on_death(username, score)
-                    # 展示积分榜，并处理切换用户
+                    shaker.start(12, 700)
                     action = show_scoreboard(screen, font_over, font_score, score_manager, username)
                     if action == "__switch_user__":
                         new_user = username_input(screen, font_over, font_score)
                         if new_user:
                             username = new_user
-                    # 重置到等待 R 的状态（在事件处理中响应 R）
+                    move_accum = 0.0
+
+            # 传送门生成
+            now = pygame.time.get_ticks()
+            if portal_pair is None and (now - last_portal_time) >= PORTAL_SPAWN_COOLDOWN_MS and random.random() < 0.02:
+                cols = WINDOW_WIDTH // GRID_SIZE
+                rows = WINDOW_HEIGHT // GRID_SIZE
+                a = (random.randrange(cols), random.randrange(rows))
+                b = (random.randrange(cols), random.randrange(rows))
+                if a != b and a not in snake.body and b not in snake.body:
+                    portal_pair = (a, b, float(PORTAL_LIFE_MS))
+                    last_portal_time = now
+            if portal_pair is not None:
+                a, b, life = portal_pair
+                life -= dt_ms
+                if life <= 0:
+                    portal_pair = None
+                else:
+                    portal_pair = (a, b, life)
+
+            move_accum += dt_ms
+            while move_accum >= effective_interval:
+                move_accum -= effective_interval
+                next_pos = (snake.head[0] + snake.direction[0], snake.head[1] + snake.direction[1])
+                if portal_pair is not None:
+                    a, b, _ = portal_pair
+                    if next_pos == a:
+                        next_pos = b
+                    elif next_pos == b:
+                        next_pos = a
+                if invincible_ms_left > 0 and check_wall_collision(next_pos):
+                    cols = WINDOW_WIDTH // GRID_SIZE
+                    rows = WINDOW_HEIGHT // GRID_SIZE
+                    next_pos = (next_pos[0] % cols, next_pos[1] % rows)
+                will_grow = (food.pos is not None and next_pos == food.pos)
+                picked_special = None
+                for it in special_items:
+                    if next_pos == tuple(it["pos"]):
+                        picked_special = it
+                        break
+                snake.body.insert(0, next_pos)
+                if not (will_grow or picked_special):
+                    snake.body.pop()
+                if snake.head == food.pos:
+                    score += 1
+                    food.respawn(snake.body)
+                    shaker.start(6, 250)
+                    cx = snake.head[0] * GRID_SIZE + GRID_SIZE // 2
+                    cy = snake.head[1] * GRID_SIZE + GRID_SIZE // 2
+                    for _ in range(PARTICLE_COUNT):
+                        particles.append(Particle(cx, cy, random.choice([RED, GOLD])))
+                if picked_special:
+                    t = picked_special["type"]
+                    if t == "poison":
+                        score = max(0, score - 1)
+                        dark_vision_ms_left = 5000.0
+                    elif t == "hallucination":
+                        invert_ms_left = 10000.0
+                    elif t == "golden":
+                        score += 5
+                        invincible_ms_left = 3000.0
+                    special_items.remove(picked_special)
+                    shaker.start(8, 300)
+                    cx = next_pos[0] * GRID_SIZE + GRID_SIZE // 2
+                    cy = next_pos[1] * GRID_SIZE + GRID_SIZE // 2
+                    for _ in range(PARTICLE_COUNT):
+                        particles.append(Particle(cx, cy, random.choice([GOLD, WHITE])))
+                hazard_positions = {(int(hz["x"]), hz["y"]) for hz in moving_hazards}
+                if (check_wall_collision(snake.head) and invincible_ms_left <= 0) or snake.hits_self() or (snake.head in obstacles) or (snake.head in hazard_positions):
+                    game_over = True
+                    score_manager.update_on_death(username, score)
+                    shaker.start(14, 700)
+                    action = show_scoreboard(screen, font_over, font_score, score_manager, username)
+                    if action == "__switch_user__":
+                        new_user = username_input(screen, font_over, font_score)
+                        if new_user:
+                            username = new_user
                     move_accum = 0.0
                     break
+                trail.appendleft((snake.head[0] * GRID_SIZE + GRID_SIZE // 2,
+                                  snake.head[1] * GRID_SIZE + GRID_SIZE // 2, pygame.time.get_ticks()))
+
+            alive_particles = []
+            for p in particles:
+                p.update(dt_ms)
+                if p.alive():
+                    alive_particles.append(p)
+            particles = alive_particles
+
+            if len(special_items) < 2 and random.random() < 0.02:
+                cols = WINDOW_WIDTH // GRID_SIZE
+                rows = WINDOW_HEIGHT // GRID_SIZE
+                pos = (random.randrange(cols), random.randrange(rows))
+                if pos not in snake.body and pos != food.pos and pos not in obstacles:
+                    r = random.random()
+                    if r < 0.6:
+                        t = "poison"
+                        color = PURPLE
+                    elif r < 0.9:
+                        t = "hallucination"
+                        color = CYAN
+                    else:
+                        t = "golden"
+                        color = GOLD
+                    special_items.append({"type": t, "pos": pos, "color": color})
 
         # 渲染
-        screen.fill(BLACK)
-        draw_snake(screen, snake)
-        draw_food(screen, food)
-        render_score(screen, font_score, score)
-        draw_speed_info(screen, font_small, score, spd)
+        draw_grid(world)
+        # 障碍
+        for ob in obstacles:
+            pygame.draw.rect(world, (60, 60, 80), pygame.Rect(ob[0] * GRID_SIZE, ob[1] * GRID_SIZE, GRID_SIZE, GRID_SIZE))
+        for hz in moving_hazards:
+            pygame.draw.rect(world, (200, 50, 50), pygame.Rect(int(hz["x"]) * GRID_SIZE, hz["y"] * GRID_SIZE, GRID_SIZE, GRID_SIZE))
+        # 传送门
+        if portal_pair is not None:
+            a, b, _ = portal_pair
+            pygame.draw.rect(world, (0, 120, 255), pygame.Rect(a[0] * GRID_SIZE, a[1] * GRID_SIZE, GRID_SIZE, GRID_SIZE), 3)
+            pygame.draw.rect(world, (255, 140, 0), pygame.Rect(b[0] * GRID_SIZE, b[1] * GRID_SIZE, GRID_SIZE, GRID_SIZE), 3)
+        # 特殊道具
+        for it in special_items:
+            draw_block(world, it["color"], tuple(it["pos"]))
+        draw_food(world, food)
+        # 霓虹拖尾
+        now_ticks = pygame.time.get_ticks()
+        for x, y, t0 in list(trail):
+            life = now_ticks - t0
+            if life > TRAIL_FADE_MS:
+                continue
+            alpha = max(0, 180 - int(180 * (life / TRAIL_FADE_MS)))
+            s = pygame.Surface((8, 8), pygame.SRCALPHA)
+            pygame.draw.circle(s, (0, 255, 128, alpha), (4, 4), 4)
+            world.blit(s, (x - 4, y - 4))
+        draw_snake(world, snake)
+        draw_particles(world, particles)
+        render_score(world, font_score, score)
+        draw_speed_info(world, font_small, score, spd)
         if paused and not game_over:
-            draw_pause_overlay(screen, font_over, font_small, score)
-            draw_pause_indicator(screen)
+            draw_pause_overlay(world, font_over, font_small, score)
+            draw_pause_indicator(world)
+        if invincible_ms_left > 0:
+            pygame.draw.rect(world, (255, 215, 0), pygame.Rect(snake.head[0] * GRID_SIZE, snake.head[1] * GRID_SIZE, GRID_SIZE, GRID_SIZE), 2)
+        if dark_vision_ms_left > 0:
+            center_px = (snake.head[0] * GRID_SIZE + GRID_SIZE // 2, snake.head[1] * GRID_SIZE + GRID_SIZE // 2)
+            draw_dark_vision(world, center_px, 60)
         if game_over:
-            render_game_over(screen, font_over)
+            render_game_over(world, font_over)
+        off = shaker.offset()
+        screen.fill((0, 0, 0))
+        screen.blit(world, off)
         pygame.display.flip()
-
-        # 帧率控制由 clock.tick 在顶部完成
-
     pygame.quit()
     sys.exit(0)
 
