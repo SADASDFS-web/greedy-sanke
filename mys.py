@@ -1,3 +1,4 @@
-import numpy as np
 
-print(np.__version__)
+import pygame
+
+print(pygame.__version__)
