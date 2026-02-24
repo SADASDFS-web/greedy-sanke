@@ -11,9 +11,12 @@
 # 游戏结束与按 R 重开等完整功能。所有关键逻辑均含中文注释。
 
 import sys
+import os
+import json
+import time
 import random
 import pygame
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Dict, Any
 
 
 # -------------------------------
@@ -31,6 +34,21 @@ RED = (200, 0, 0)
 
 # 每秒帧数（游戏速度）
 FPS: int = 10
+
+# 动态速度调节参数（可根据需求调整）
+# 每达到 SCORE_THRESHOLD 分，移动间隔减少 SPEED_REDUCTION_MS 毫秒，最低不低于 MIN_SPEED_MS
+SCORE_THRESHOLD: int = 5
+SPEED_REDUCTION_MS: int = 20
+MIN_SPEED_MS: int = 80
+# 初始移动间隔（毫秒），与 10 FPS 的节奏一致
+BASE_INTERVAL_MS: int = 100
+# 速度变化过渡时长（毫秒），用于平滑动画
+SPEED_TRANSITION_MS: int = 500
+
+# 用户与积分管理配置
+MAX_USERNAME_LENGTH: int = 12
+# 本地持久化文件名（相当于 storage_key）
+SCORE_STORAGE_FILE: str = "scores.json"
 
 
 def get_chinese_font(size: int) -> pygame.font.Font:
@@ -175,6 +193,183 @@ class Food:
             self.pos = random.choice(available)
 
 
+class SpeedManager:
+    """
+    动态速度管理器
+    用途：根据分数计算目标移动间隔，并在一定过渡时间内平滑变化
+    属性：
+        base_interval_ms: 初始移动间隔
+        current_interval_ms: 当前实际生效的移动间隔（随过渡逐帧变化）
+        target_interval_ms: 目标移动间隔（由分数决定）
+        transition_ms: 过渡总时长（毫秒）
+        _transition_elapsed: 当前过渡已用时（毫秒）
+    """
+
+    def __init__(
+        self,
+        base_interval_ms: int = BASE_INTERVAL_MS,
+        score_threshold: int = SCORE_THRESHOLD,
+        reduction_ms: int = SPEED_REDUCTION_MS,
+        min_interval_ms: int = MIN_SPEED_MS,
+        transition_ms: int = SPEED_TRANSITION_MS,
+    ) -> None:
+        self.base_interval_ms = float(base_interval_ms)
+        self.score_threshold = score_threshold
+        self.reduction_ms = reduction_ms
+        self.min_interval_ms = float(min_interval_ms)
+        self.transition_ms = float(transition_ms)
+        self.current_interval_ms = float(base_interval_ms)
+        self.target_interval_ms = float(base_interval_ms)
+        self._from_interval_ms = float(base_interval_ms)
+        self._transition_elapsed = 0.0
+
+    def level_for_score(self, score: int) -> int:
+        """
+        根据分数计算速度等级（从 1 开始）
+        参数：
+            score: 当前得分
+        返回值：
+            等级整数
+        """
+        return score // self.score_threshold + 1
+
+    def next_threshold(self, score: int) -> int:
+        """
+        计算下一个速度等级的分数阈值
+        参数：
+            score: 当前得分
+        返回值：
+            下一阈值分数
+        """
+        return (score // self.score_threshold + 1) * self.score_threshold
+
+    def compute_target_interval(self, score: int) -> float:
+        """
+        根据分数计算目标移动间隔
+        参数：
+            score: 当前得分
+        返回值：
+            目标间隔（毫秒，float）
+        """
+        steps = score // self.score_threshold
+        target = self.base_interval_ms - steps * self.reduction_ms
+        return max(float(target), self.min_interval_ms)
+
+    def set_score(self, score: int) -> None:
+        """
+        根据分数更新目标间隔，若目标改变则开启过渡动画
+        参数：
+            score: 当前得分
+        返回值：无
+        """
+        new_target = self.compute_target_interval(score)
+        if abs(new_target - self.target_interval_ms) > 1e-6:
+            self._from_interval_ms = self.current_interval_ms
+            self.target_interval_ms = new_target
+            self._transition_elapsed = 0.0
+
+    def update(self, dt_ms: float) -> None:
+        """
+        时间步进，推进过渡动画
+        参数：
+            dt_ms: 本帧经过的毫秒数
+        返回值：无
+        """
+        if self.current_interval_ms == self.target_interval_ms:
+            return
+        self._transition_elapsed += dt_ms
+        t = min(self._transition_elapsed / self.transition_ms, 1.0)
+        # 采用简单的平滑插值（ease-in-out 可进一步优化，这里线性足够）
+        self.current_interval_ms = self._from_interval_ms + (self.target_interval_ms - self._from_interval_ms) * t
+
+
+class ScoreManager:
+    """
+    用户积分管理系统
+    用途：维护本地积分榜，支持多用户、最高分、最后游玩时间与历史次数，并持久化到文件
+    数据格式（JSON）：
+    {
+        "users": {
+            "用户名": {"high_score": 10, "last_play_time": "YYYY-MM-DD HH:MM", "play_count": 3},
+            ...
+        }
+    }
+    """
+
+    def __init__(self, storage_path: str = SCORE_STORAGE_FILE) -> None:
+        """
+        初始化积分管理
+        参数：
+            storage_path: 存储文件路径
+        返回值：无
+        """
+        self.storage_path = storage_path
+        self.data: Dict[str, Any] = {"users": {}}
+        self.load()
+
+    def load(self) -> None:
+        """
+        从本地文件加载积分数据（若不存在则保持默认空数据）
+        返回值：无
+        """
+        if os.path.exists(self.storage_path):
+            try:
+                with open(self.storage_path, "r", encoding="utf-8") as f:
+                    self.data = json.load(f)
+            except Exception:
+                self.data = {"users": {}}
+
+    def save(self) -> None:
+        """
+        将当前积分数据保存到本地文件
+        返回值：无
+        """
+        tmp_path = self.storage_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self.storage_path)
+
+    def ensure_user(self, username: str) -> None:
+        """
+        确保用户条目存在
+        参数：
+            username: 用户名
+        返回值：无
+        """
+        if username not in self.data["users"]:
+            self.data["users"][username] = {
+                "high_score": 0,
+                "last_play_time": "",
+                "play_count": 0,
+            }
+
+    def update_on_death(self, username: str, score: int) -> None:
+        """
+        玩家死亡时更新积分与游玩信息
+        参数：
+            username: 用户名
+            score: 本局得分
+        返回值：无
+        """
+        self.ensure_user(username)
+        user = self.data["users"][username]
+        user["play_count"] = int(user.get("play_count", 0)) + 1
+        if score > int(user.get("high_score", 0)):
+            user["high_score"] = int(score)
+        user["last_play_time"] = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+        self.save()
+
+    def get_sorted_leaderboard(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """
+        获取排序后的积分榜（按 high_score 降序）
+        返回值：
+            列表，元素为 (用户名, 用户数据字典)
+        """
+        users = list(self.data.get("users", {}).items())
+        users.sort(key=lambda item: int(item[1].get("high_score", 0)), reverse=True)
+        return users
+
+
 def draw_block(surface: pygame.Surface, color: Tuple[int, int, int], grid_pos: Tuple[int, int]) -> None:
     """
     在屏幕上绘制单个网格方块
@@ -254,6 +449,143 @@ def check_wall_collision(head: Tuple[int, int]) -> bool:
     return x < 0 or x >= cols or y < 0 or y >= rows
 
 
+def draw_speed_info(surface: pygame.Surface, font: pygame.font.Font, score: int, spd: SpeedManager) -> None:
+    """
+    显示速度等级与下个阈值提示
+    参数：
+        surface: 目标绘制 Surface
+        font: 字体
+        score: 当前得分
+        spd: 速度管理器
+    返回值：无
+    """
+    level = spd.level_for_score(score)
+    next_th = spd.next_threshold(score)
+    text = f"速度：Lv{level}  下一级阈值：{next_th}"
+    surface.blit(font.render(text, True, WHITE), (8, 36))
+
+
+def draw_pause_overlay(surface: pygame.Surface, font_big: pygame.font.Font, font_small: pygame.font.Font, score: int) -> None:
+    """
+    绘制暂停时的半透明遮罩与提示
+    参数：
+        surface: 目标绘制 Surface
+        font_big: 大字号字体
+        font_small: 小字号字体
+        score: 当前分数
+    返回值：无
+    """
+    overlay = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 140))
+    surface.blit(overlay, (0, 0))
+    msg = "游戏已暂停"
+    txt = font_big.render(msg, True, WHITE)
+    rect = txt.get_rect(center=(WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2 - 20))
+    surface.blit(txt, rect.topleft)
+    info = f"当前得分：{score}    空格键继续"
+    surface.blit(font_small.render(info, True, WHITE), (rect.left, rect.bottom + 10))
+
+
+def draw_pause_indicator(surface: pygame.Surface) -> None:
+    """
+    左上角暂停指示灯（黄色圆点）
+    参数：
+        surface: 目标绘制 Surface
+    返回值：无
+    """
+    pygame.draw.circle(surface, (255, 215, 0), (6, 58), 5)
+
+
+def username_input(screen: pygame.Surface, font_big: pygame.font.Font, font_small: pygame.font.Font) -> Optional[str]:
+    """
+    用户名输入界面（阻塞式，直到输入有效用户名或退出）
+    参数：
+        screen: 绘制目标
+        font_big: 大字号字体
+        font_small: 小字号字体
+    返回值：
+        合法用户名字符串；若窗口关闭则返回 None
+    """
+    input_text = ""
+    clock = pygame.time.Clock()
+    notice_color = WHITE
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return None
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_RETURN:
+                    name = input_text.strip()
+                    if not name:
+                        notice_color = RED
+                    elif len(name) > MAX_USERNAME_LENGTH:
+                        notice_color = RED
+                    else:
+                        return name
+                elif event.key == pygame.K_BACKSPACE:
+                    input_text = input_text[:-1]
+                elif event.key == pygame.K_ESCAPE:
+                    return None
+                else:
+                    if event.unicode and event.unicode.isprintable():
+                        if len(input_text) < MAX_USERNAME_LENGTH:
+                            input_text += event.unicode
+
+        screen.fill(BLACK)
+        title = font_big.render("请输入用户名（回车确定）", True, WHITE)
+        title_rect = title.get_rect(center=(WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2 - 60))
+        screen.blit(title, title_rect.topleft)
+        box_rect = pygame.Rect(WINDOW_WIDTH // 2 - 180, WINDOW_HEIGHT // 2 - 20, 360, 40)
+        pygame.draw.rect(screen, WHITE, box_rect, 2)
+        txt_surface = font_big.render(input_text, True, notice_color)
+        screen.blit(txt_surface, (box_rect.x + 8, box_rect.y + 4))
+        tips = font_small.render(f"长度 ≤ {MAX_USERNAME_LENGTH}，Esc 退出", True, WHITE)
+        screen.blit(tips, (box_rect.x, box_rect.bottom + 10))
+        pygame.display.flip()
+        clock.tick(30)
+
+
+def show_scoreboard(screen: pygame.Surface, font_big: pygame.font.Font, font_small: pygame.font.Font, manager: ScoreManager, current_user: str) -> Optional[str]:
+    """
+    展示积分榜界面，支持按键切换用户与重新开始
+    参数：
+        screen: 绘制目标
+        font_big: 大字号字体
+        font_small: 小字号字体
+        manager: 积分管理器
+        current_user: 当前用户名
+    返回值：
+        若用户选择切换用户，返回特殊标记字符串 "__switch_user__"
+        若用户选择继续当前用户，返回 None
+    """
+    clock = pygame.time.Clock()
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return None
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_r:
+                    return None
+                elif event.key == pygame.K_u:
+                    return "__switch_user__"
+
+        screen.fill(BLACK)
+        title = font_big.render("积分榜（按 R 重开 / U 切换用户）", True, WHITE)
+        screen.blit(title, (40, 30))
+        header = font_small.render("排名    用户名            最高分     最后游玩时间    次数", True, WHITE)
+        screen.blit(header, (40, 90))
+        y = 120
+        for idx, (name, info) in enumerate(manager.get_sorted_leaderboard(), start=1):
+            line = f"{idx:>2}      {name:<12}     {int(info.get('high_score', 0)):>5}     {info.get('last_play_time',''):<16}  {int(info.get('play_count',0)):>3}"
+            color = WHITE if name != current_user else (0, 180, 255)
+            screen.blit(font_small.render(line, True, color), (40, y))
+            y += 26
+            if y > WINDOW_HEIGHT - 40:
+                break
+        pygame.display.flip()
+        clock.tick(30)
+
+
 def main() -> None:
     """
     游戏主入口
@@ -272,13 +604,24 @@ def main() -> None:
     # 字体：分数 24 号，结束提示 36 号
     font_score = get_chinese_font(24)
     font_over = get_chinese_font(36)
+    font_small = get_chinese_font(20)
 
-    # 游戏对象
+    # 用户名输入
+    username = username_input(screen, font_over, font_small)
+    if not username:
+        pygame.quit()
+        sys.exit(0)
+
+    # 系统对象
     snake = Snake(init_length=3)
     food = Food()
     food.respawn(snake.body)
     score = 0
     game_over = False
+    paused = False
+    spd = SpeedManager()
+    move_accum = 0.0  # 积累计时（毫秒）
+    score_manager = ScoreManager(SCORE_STORAGE_FILE)
 
     running = True
     while running:
@@ -287,7 +630,9 @@ def main() -> None:
             if event.type == pygame.QUIT:
                 running = False
             elif event.type == pygame.KEYDOWN:
-                if not game_over:
+                if event.key == pygame.K_SPACE and not game_over:
+                    paused = not paused
+                elif not game_over and not paused:
                     # WSAD 控制方向
                     if event.key == pygame.K_w:
                         snake.set_direction((0, -1))
@@ -300,38 +645,60 @@ def main() -> None:
                 else:
                     # 游戏结束状态下按 R 重开
                     if event.key == pygame.K_r:
+                        # 在积分榜界面 R 重开会返回主游戏
                         snake.reset()
                         food.respawn(snake.body)
                         score = 0
+                        spd = SpeedManager()
+                        move_accum = 0.0
+                        paused = False
                         game_over = False
 
-        # 逻辑更新（非游戏结束状态才进行）
-        if not game_over:
-            # 判断是否吃到食物
-            will_grow = (food.pos is not None and (snake.head[0] + snake.direction[0],
-                                                   snake.head[1] + snake.direction[1]) == food.pos)
-            snake.move(grow=will_grow)
-
-            # 吃到食物：加分并刷新食物
-            if snake.head == food.pos:
-                score += 1
-                food.respawn(snake.body)
-
-            # 撞墙或自撞：游戏结束
-            if check_wall_collision(snake.head) or snake.hits_self():
-                game_over = True
+        dt_ms = clock.tick(FPS)
+        # 逻辑更新（非游戏结束 & 非暂停）
+        if not game_over and not paused:
+            # 速度管理更新与移动步进
+            spd.set_score(score)
+            spd.update(dt_ms)
+            move_accum += dt_ms
+            # 一帧可能多次移动（当 current_interval 低于帧间隔时）
+            while move_accum >= spd.current_interval_ms:
+                move_accum -= spd.current_interval_ms
+                will_grow = (food.pos is not None and (snake.head[0] + snake.direction[0],
+                                                       snake.head[1] + snake.direction[1]) == food.pos)
+                snake.move(grow=will_grow)
+                # 吃到食物：加分并刷新食物
+                if snake.head == food.pos:
+                    score += 1
+                    food.respawn(snake.body)
+                # 撞墙或自撞：游戏结束
+                if check_wall_collision(snake.head) or snake.hits_self():
+                    game_over = True
+                    score_manager.update_on_death(username, score)
+                    # 展示积分榜，并处理切换用户
+                    action = show_scoreboard(screen, font_over, font_score, score_manager, username)
+                    if action == "__switch_user__":
+                        new_user = username_input(screen, font_over, font_score)
+                        if new_user:
+                            username = new_user
+                    # 重置到等待 R 的状态（在事件处理中响应 R）
+                    move_accum = 0.0
+                    break
 
         # 渲染
         screen.fill(BLACK)
         draw_snake(screen, snake)
         draw_food(screen, food)
         render_score(screen, font_score, score)
+        draw_speed_info(screen, font_small, score, spd)
+        if paused and not game_over:
+            draw_pause_overlay(screen, font_over, font_small, score)
+            draw_pause_indicator(screen)
         if game_over:
             render_game_over(screen, font_over)
         pygame.display.flip()
 
-        # 帧率控制
-        clock.tick(FPS)
+        # 帧率控制由 clock.tick 在顶部完成
 
     pygame.quit()
     sys.exit(0)
@@ -339,4 +706,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
